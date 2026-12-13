@@ -4,6 +4,7 @@ SOURCE ?= $(HOME)/Documentos
 REMOTE ?= gdrive:Documentos-Arch
 RCLONE ?= rclone
 DEBOUNCE ?= 2s
+STATE_DIR ?= $(if $(XDG_STATE_HOME),$(XDG_STATE_HOME)/rclone-sync,$(HOME)/.local/state/rclone-sync)
 BIN_DIR ?= $(HOME)/.local/bin
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
 
@@ -37,13 +38,13 @@ test:
 check: format-check vet test build
 
 sync: build
-	@"./$(BUILD_BIN)" sync --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)"
+	@"./$(BUILD_BIN)" sync --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
 
 dry-run: build
-	@"./$(BUILD_BIN)" sync --dry-run --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)"
+	@"./$(BUILD_BIN)" sync --dry-run --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
 
 run: build
-	@"./$(BUILD_BIN)" watch --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --debounce "$(DEBOUNCE)"
+	@"./$(BUILD_BIN)" watch --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --debounce "$(DEBOUNCE)" --state-dir "$(STATE_DIR)"
 
 service-install: build
 	@command -v systemctl >/dev/null 2>&1 || { printf '%s\n' 'systemctl is required' >&2; exit 1; }
@@ -51,7 +52,7 @@ service-install: build
 	@mkdir -p "$(BIN_DIR)" "$(SYSTEMD_USER_DIR)"
 	@install -m 755 "$(BUILD_BIN)" "$(INSTALL_BIN)"
 	@rclone_path="$$(command -v "$(RCLONE)")"; \
-	  "$(INSTALL_BIN)" service-unit --binary "$(INSTALL_BIN)" --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$$rclone_path" --debounce "$(DEBOUNCE)" > "$(SERVICE_FILE).tmp"
+	  "$(INSTALL_BIN)" service-unit --binary "$(INSTALL_BIN)" --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$$rclone_path" --debounce "$(DEBOUNCE)" --state-dir "$(STATE_DIR)" > "$(SERVICE_FILE).tmp"
 	@mv "$(SERVICE_FILE).tmp" "$(SERVICE_FILE)"
 	@systemctl --user daemon-reload
 	@systemctl --user enable $(APP).service

@@ -70,7 +70,9 @@ Preview the changes before allowing the mirror to update Drive:
 make dry-run
 ```
 
-Review the output carefully. A one-way mirror removes destination items that do not exist in the local source. When the preview is correct, run:
+Review the output carefully. On the first sync, if one side has files and the other is empty, the populated side is copied into the empty one. If both sides already contain files, the local folder wins and remote-only files are removed. After the first successful sync, the local folder is authoritative and local deletions are propagated to Drive. The app stores this one-time initialization state under `STATE_DIR`; the default is `${XDG_STATE_HOME:-$HOME/.local/state}/rclone-sync`.
+
+When the preview is correct, run:
 
 ```sh
 make sync
@@ -115,14 +117,14 @@ make service-uninstall
 
 ## 8. Change paths or timing
 
-Pass Make variables to override the source, remote, rclone executable, or debounce interval:
+Pass Make variables to override the source, remote, rclone executable, debounce interval, or state directory:
 
 ```sh
 make dry-run SOURCE="$HOME/Documents" REMOTE="gdrive:Archive" RCLONE="/usr/bin/rclone"
-make service-install SOURCE="$HOME/Documents" REMOTE="gdrive:Archive" RCLONE="/usr/bin/rclone" DEBOUNCE="3s"
+make service-install SOURCE="$HOME/Documents" REMOTE="gdrive:Archive" RCLONE="/usr/bin/rclone" DEBOUNCE="3s" STATE_DIR="$HOME/.local/state/rclone-sync"
 ```
 
-Re-run `make service-install` after changing service settings so the unit file is regenerated. The defaults are `SOURCE=$HOME/Documentos`, `REMOTE=gdrive:Documentos-Arch`, `RCLONE=rclone`, and `DEBOUNCE=2s`.
+Re-run `make service-install` after changing service settings so the unit file is regenerated. The defaults are `SOURCE=$HOME/Documentos`, `REMOTE=gdrive:Documentos-Arch`, `RCLONE=rclone`, `DEBOUNCE=2s`, and `STATE_DIR=${XDG_STATE_HOME:-$HOME/.local/state}/rclone-sync`.
 
 ## Troubleshooting
 

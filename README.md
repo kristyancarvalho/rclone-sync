@@ -1,50 +1,73 @@
-# rclone-sync
+<div align="center">
+  <h1>rclone-sync</h1>
+  <p>Watch a local folder and mirror it to Google Drive with rclone.</p>
+  <p>
+    <a href="https://github.com/kristyancarvalho/rclone-sync/actions/workflows/ci.yml"><img src="https://github.com/kristyancarvalho/rclone-sync/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+    <a href="https://go.dev/"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go" alt="Go 1.27.5"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License"></a>
+  </p>
+</div>
 
-`rclone-sync` watches `~/Documentos` and mirrors its contents to `gdrive:Documentos-Arch` on Google Drive. It uses the installed rclone executable for transfers and a small Go program for filesystem monitoring.
+`rclone-sync` is a small Linux program that monitors `~/Documentos` and synchronizes it to `gdrive:Documentos-Arch`. It uses rclone for Google Drive access and a Go filesystem watcher for change detection.
 
-The sync is one-way. Files removed from `~/Documentos` are removed from the remote destination. Use `make dry-run` to preview a sync before applying it.
+The sync is one-way. Items deleted from the local source are removed from the remote destination. Run `make dry-run` first to preview the planned changes.
 
-## Requirements
+## Contents
 
-- Linux with systemd user services
-- Go 1.27.5
-- rclone installed and configured with a `gdrive` remote
-- A Google Drive folder available as `gdrive:Documentos-Arch`
+- [Quick start](#quick-start)
+- [Setup guide](docs/setup.md)
+- [Commands](#commands)
+- [Configuration](#configuration)
+- [Behavior](#behavior)
+- [CI](#ci)
 
-Configure the remote with `rclone config` before running the sync. The Makefile uses `rclone` from `PATH` by default.
+## Quick start
+
+See the [step-by-step setup guide](docs/setup.md) for Go, rclone, Google Drive authorization, and service installation.
+
+```sh
+rclone config
+mkdir -p "$HOME/Documentos"
+make dry-run
+make sync
+make service-install
+make service-start
+```
+
+Configure an rclone remote named `gdrive` before running these commands. Review the dry-run output because sync also removes remote-only items.
 
 ## Commands
 
-```sh
-make build
-make dry-run
-make sync
-make run
-```
-
-`make run` performs an initial sync, then monitors the source directory. Changes are grouped for two seconds before a sync starts. Transient rclone failures are retried with increasing delays up to one minute.
-
-To install and manage the user service:
-
-```sh
-make service-install
-make service-start
-make service-status
-make service-logs
-make service-stop
-make service-uninstall
-```
-
-The service is enabled to start with the user's systemd session. It does not require root privileges and does not stay active after logout unless user lingering is enabled separately.
+| Command | Description |
+| --- | --- |
+| `make build` | Build the stripped, CGO-free binary in `bin/`. |
+| `make dry-run` | Preview changes without modifying Google Drive. |
+| `make sync` | Run one sync immediately. |
+| `make run` | Sync once, then watch for changes in the foreground. |
+| `make service-install` | Install and enable a systemd user service. |
+| `make service-start` | Start the service. |
+| `make service-status` | Show service status. |
+| `make service-logs` | Follow service logs. |
+| `make service-stop` | Stop the service. |
+| `make service-uninstall` | Stop and remove the service and installed binary. |
+| `make check` | Check formatting, run `go vet` and tests, and build. |
 
 ## Configuration
 
-Override Makefile variables when invoking a target:
+Override Makefile variables for a command:
 
 ```sh
 make sync SOURCE="$HOME/Documentos" REMOTE="gdrive:Documentos-Arch" RCLONE="/usr/bin/rclone"
 ```
 
-Available variables are `SOURCE`, `REMOTE`, `RCLONE`, and `DEBOUNCE`. The defaults are `$HOME/Documentos`, `gdrive:Documentos-Arch`, `rclone`, and `2s`. These values are written into the systemd unit when `make service-install` runs.
+`SOURCE`, `REMOTE`, `RCLONE`, and `DEBOUNCE` default to `$HOME/Documentos`, `gdrive:Documentos-Arch`, `rclone`, and `2s`. Re-run `make service-install` to update the values stored in the service unit.
 
-The monitor watches directories recursively, including newly created directories. Symbolic links are not copied by rclone's default sync behavior.
+## Behavior
+
+The monitor performs an initial sync, recursively watches existing and new directories, and groups file changes for two seconds. Failed rclone operations are retried with increasing delays up to one minute. Symbolic links are not copied by rclone's default sync behavior.
+
+The systemd user service starts with the user's systemd session and does not require root privileges. It does not stay active after logout unless user lingering is enabled separately.
+
+## CI
+
+GitHub Actions runs `make check` on pushes and pull requests.

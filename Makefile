@@ -15,14 +15,26 @@ SERVICE_FILE := $(SYSTEMD_USER_DIR)/$(APP).service
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build sync dry-run run service-install service-start service-stop service-status service-logs service-uninstall clean
+.PHONY: help build format-check vet test check sync dry-run run service-install service-start service-stop service-status service-logs service-uninstall clean
 
 help:
-	@printf '%s\n' 'Available targets:' '  build              Build the lightweight binary' '  sync               Run a one-way sync' '  dry-run            Preview a one-way sync' '  run                Sync once, then monitor changes' '  service-install    Install and enable the user service' '  service-start      Start the user service' '  service-stop       Stop the user service' '  service-status     Show the user service status' '  service-logs       Follow the user service logs' '  service-uninstall  Stop and remove the user service'
+	@printf '%s\n' 'Available targets:' '  build              Build the lightweight binary' '  format-check       Check Go formatting' '  vet                Run go vet' '  test               Run Go tests' '  check              Run formatting, vet, tests, and build' '  sync               Run a one-way sync' '  dry-run            Preview a one-way sync' '  run                Sync once, then monitor changes' '  service-install    Install and enable the user service' '  service-start      Start the user service' '  service-stop       Stop the user service' '  service-status     Show the user service status' '  service-logs       Follow the user service logs' '  service-uninstall  Stop and remove the user service'
 
 build:
 	@mkdir -p "$(BUILD_DIR)"
 	@CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o "$(BUILD_BIN)" ./cmd/rclone-sync
+
+format-check:
+	@unformatted="$$(gofmt -l $$(find . -name '*.go' -not -path './.git/*'))"; \
+	  if [ -n "$$unformatted" ]; then printf '%s\n' "$$unformatted"; exit 1; fi
+
+vet:
+	@go vet ./...
+
+test:
+	@go test ./...
+
+check: format-check vet test build
 
 sync: build
 	@"./$(BUILD_BIN)" sync --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)"

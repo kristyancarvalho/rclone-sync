@@ -168,11 +168,7 @@ func expandHome(path string) (string, error) {
 }
 
 func syncOnce(ctx context.Context, cfg config, dryRun bool) error {
-	args := []string{"sync", "--log-level", "INFO", "--create-empty-src-dirs"}
-	if dryRun {
-		args = append(args, "--dry-run")
-	}
-	args = append(args, cfg.source, cfg.remote)
+	args := syncArgs(cfg, dryRun)
 	log.Printf("starting sync from %s to %s", cfg.source, cfg.remote)
 	cmd := exec.CommandContext(ctx, cfg.rclone, args...)
 	cmd.Stdout = os.Stdout
@@ -182,6 +178,15 @@ func syncOnce(ctx context.Context, cfg config, dryRun bool) error {
 	}
 	log.Printf("sync completed")
 	return nil
+}
+
+func syncArgs(cfg config, dryRun bool) []string {
+	args := []string{"sync", "--log-level", "INFO", "--create-empty-src-dirs"}
+	if dryRun {
+		args = append(args, "--dry-run")
+	}
+	args = append(args, cfg.source, cfg.remote)
+	return args
 }
 
 func watch(ctx context.Context, cfg config) error {

@@ -21,3 +21,7 @@ Accepted types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `bui
 ## Specifications
 
 The `specs/` directory is local and is not versioned.
+
+## Development
+
+Use Go 1.27.5 and run `make check` before opening a pull request. Keep Go source files comment-free and write project documentation in English.

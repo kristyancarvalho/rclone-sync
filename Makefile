@@ -4,6 +4,10 @@ SOURCE ?= $(HOME)/Documentos
 REMOTE ?= gdrive:Documentos-Arch
 RCLONE ?= rclone
 DEBOUNCE ?= 2s
+INTERVAL ?= 30s
+RESYNC ?=
+FORCE ?=
+SYNC_FLAGS = $(if $(RESYNC),--resync) $(if $(FORCE),--force)
 STATE_DIR ?= $(if $(XDG_STATE_HOME),$(XDG_STATE_HOME)/rclone-sync,$(HOME)/.local/state/rclone-sync)
 BIN_DIR ?= $(HOME)/.local/bin
 SYSTEMD_USER_DIR ?= $(HOME)/.config/systemd/user
@@ -19,7 +23,7 @@ SERVICE_FILE := $(SYSTEMD_USER_DIR)/$(APP).service
 .PHONY: help build format-check vet test check sync dry-run run service-install service-start service-stop service-status service-logs service-uninstall clean
 
 help:
-	@printf '%s\n' 'Available targets:' '  build              Build the lightweight binary' '  format-check       Check Go formatting' '  vet                Run go vet' '  test               Run Go tests' '  check              Run formatting, vet, tests, and build' '  sync               Run a one-way sync' '  dry-run            Preview a one-way sync' '  run                Sync once, then monitor changes' '  service-install    Install and enable the user service' '  service-start      Start the user service' '  service-stop       Stop the user service' '  service-status     Show the user service status' '  service-logs       Follow the user service logs' '  service-uninstall  Stop and remove the user service'
+	@printf '%s\n' 'Available targets:' '  build              Build the lightweight binary' '  format-check       Check Go formatting' '  vet                Run go vet' '  test               Run Go tests' '  check              Run formatting, vet, tests, and build' '  sync               Run a two-way sync' '  dry-run            Preview a two-way sync' '  run                Sync once, then monitor changes' '  service-install    Install and enable the user service' '  service-start      Start the user service' '  service-stop       Stop the user service' '  service-status     Show the user service status' '  service-logs       Follow the user service logs' '  service-uninstall  Stop and remove the user service'
 
 build:
 	@mkdir -p "$(BUILD_DIR)"
@@ -38,13 +42,13 @@ test:
 check: format-check vet test build
 
 sync: build
-	@"./$(BUILD_BIN)" sync --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
+	@"./$(BUILD_BIN)" sync $(SYNC_FLAGS) --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
 
 dry-run: build
-	@"./$(BUILD_BIN)" sync --dry-run --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
+	@"./$(BUILD_BIN)" sync --dry-run $(SYNC_FLAGS) --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --state-dir "$(STATE_DIR)"
 
 run: build
-	@"./$(BUILD_BIN)" watch --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --debounce "$(DEBOUNCE)" --state-dir "$(STATE_DIR)"
+	@"./$(BUILD_BIN)" watch --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$(RCLONE)" --debounce "$(DEBOUNCE)" --interval "$(INTERVAL)" --state-dir "$(STATE_DIR)"
 
 service-install: build
 	@command -v systemctl >/dev/null 2>&1 || { printf '%s\n' 'systemctl is required' >&2; exit 1; }
@@ -52,7 +56,7 @@ service-install: build
 	@mkdir -p "$(BIN_DIR)" "$(SYSTEMD_USER_DIR)"
 	@install -m 755 "$(BUILD_BIN)" "$(INSTALL_BIN)"
 	@rclone_path="$$(command -v "$(RCLONE)")"; \
-	  "$(INSTALL_BIN)" service-unit --binary "$(INSTALL_BIN)" --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$$rclone_path" --debounce "$(DEBOUNCE)" --state-dir "$(STATE_DIR)" > "$(SERVICE_FILE).tmp"
+	  "$(INSTALL_BIN)" service-unit --binary "$(INSTALL_BIN)" --source "$(SOURCE)" --remote "$(REMOTE)" --rclone "$$rclone_path" --debounce "$(DEBOUNCE)" --interval "$(INTERVAL)" --state-dir "$(STATE_DIR)" > "$(SERVICE_FILE).tmp"
 	@mv "$(SERVICE_FILE).tmp" "$(SERVICE_FILE)"
 	@systemctl --user daemon-reload
 	@systemctl --user enable $(APP).service

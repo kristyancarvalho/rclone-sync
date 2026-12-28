@@ -2,9 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -54,41 +55,191 @@ func TestExpandHome(t *testing.T) {
 	}
 }
 
-func TestSyncArgs(t *testing.T) {
-	cfg := config{source: "/home/user/Documentos", remote: "gdrive:Documentos-Arch"}
-	standard := []string{"sync", "--log-level", "INFO", "--create-empty-src-dirs", cfg.source, cfg.remote}
-	if got := syncArgs(cfg, false); !reflect.DeepEqual(got, standard) {
-		t.Fatalf("syncArgs() = %#v, want %#v", got, standard)
+func TestBisyncArgs(t *testing.T) {
+	cfg := config{source: "/home/user/Documentos", remote: "gdrive:Documentos-Arch", stateDir: "/state"}
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	normal := strings.Join(bisyncArgs(cfg, false, false, now), " ")
+	for _, want := range []string{"bisync " + cfg.source + " " + cfg.remote, "--backup-dir1 /state/backups/20260102-030405.000", "--drive-skip-gdocs", "--conflict-resolve newer"} {
+		if !strings.Contains(normal, want) {
+			t.Errorf("bisyncArgs() = %q, missing %q", normal, want)
+		}
 	}
-	dryRun := []string{"sync", "--log-level", "INFO", "--create-empty-src-dirs", "--dry-run", cfg.source, cfg.remote}
-	if got := syncArgs(cfg, true); !reflect.DeepEqual(got, dryRun) {
-		t.Fatalf("syncArgs(dry-run) = %#v, want %#v", got, dryRun)
+	for _, unwanted := range []string{"--resync", "--force", "--dry-run"} {
+		if strings.Contains(normal, unwanted) {
+			t.Errorf("bisyncArgs() = %q, unexpected %q", normal, unwanted)
+		}
 	}
-	copyArgs := []string{"copy", "--log-level", "INFO", "--create-empty-src-dirs", cfg.remote, cfg.source}
-	if got := transferArgs("copy", cfg.remote, cfg.source, false); !reflect.DeepEqual(got, copyArgs) {
-		t.Fatalf("transferArgs(copy) = %#v, want %#v", got, copyArgs)
+	cfg.force = true
+	full := strings.Join(bisyncArgs(cfg, true, true, now), " ")
+	for _, want := range []string{"--resync-mode newer", "--force", "--dry-run"} {
+		if !strings.Contains(full, want) {
+			t.Errorf("bisyncArgs() = %q, missing %q", full, want)
+		}
 	}
 }
 
-func TestChooseInitialMode(t *testing.T) {
-	tests := []struct {
-		name           string
-		localHasFiles  bool
-		remoteHasFiles bool
-		want           string
-	}{
-		{name: "empty local", remoteHasFiles: true, want: stateBootstrapPull},
-		{name: "empty remote", localHasFiles: true, want: stateBootstrapPush},
-		{name: "both empty", want: stateInitialSync},
-		{name: "both populated", localHasFiles: true, remoteHasFiles: true, want: stateInitialSync},
+type pair struct {
+	t      *testing.T
+	cfg    config
+	local  string
+	remote string
+}
+
+func newPair(t *testing.T) pair {
+	t.Helper()
+	rclone, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone is not installed")
 	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got := chooseInitialMode(test.localHasFiles, test.remoteHasFiles)
-			if got != test.want {
-				t.Fatalf("chooseInitialMode() = %q, want %q", got, test.want)
+	root := t.TempDir()
+	t.Setenv("RCLONE_CONFIG", filepath.Join(root, "rclone.conf"))
+	local := filepath.Join(root, "local")
+	remote := filepath.Join(root, "remote")
+	for _, dir := range []string{local, remote} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config{source: local, remote: ":local:" + remote, rclone: rclone, stateDir: filepath.Join(root, "state")}
+	return pair{t: t, cfg: cfg, local: local, remote: remote}
+}
+
+func (p pair) write(root, name, content string) {
+	p.t.Helper()
+	path := filepath.Join(root, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		p.t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p pair) remove(root, name string) {
+	p.t.Helper()
+	if err := os.Remove(filepath.Join(root, name)); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p pair) sync() {
+	p.t.Helper()
+	if err := syncOnce(context.Background(), p.cfg, false); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+func (p pair) expect(name, content string) {
+	p.t.Helper()
+	for _, root := range []string{p.local, p.remote} {
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if content == "" {
+			if !errors.Is(err, os.ErrNotExist) {
+				p.t.Errorf("%s still exists in %s", name, filepath.Base(root))
 			}
-		})
+			continue
+		}
+		if string(data) != content {
+			p.t.Errorf("%s in %s = %q (%v), want %q", name, filepath.Base(root), data, err, content)
+		}
+	}
+}
+
+func TestBisyncPropagatesChangesFromBothSides(t *testing.T) {
+	p := newPair(t)
+	p.write(p.local, "local.txt", "local")
+	p.write(p.remote, "remote.txt", "remote")
+	p.write(p.local, "keep/a.txt", "a")
+	p.write(p.local, "keep/b.txt", "b")
+	p.sync()
+	p.expect("local.txt", "local")
+	p.expect("remote.txt", "remote")
+
+	p.write(p.local, "new-local.txt", "one")
+	p.write(p.remote, "folder/new-remote.txt", "two")
+	p.sync()
+	p.expect("new-local.txt", "one")
+	p.expect("folder/new-remote.txt", "two")
+
+	p.write(p.local, "local.txt", "edited locally")
+	p.write(p.remote, "remote.txt", "edited remotely")
+	p.sync()
+	p.expect("local.txt", "edited locally")
+	p.expect("remote.txt", "edited remotely")
+
+	p.remove(p.local, "new-local.txt")
+	p.remove(p.remote, "folder/new-remote.txt")
+	p.sync()
+	p.expect("new-local.txt", "")
+	p.expect("folder/new-remote.txt", "")
+	p.sync()
+	p.expect("keep/a.txt", "a")
+
+	backups, err := filepath.Glob(filepath.Join(p.cfg.stateDir, "backups", "*", "folder", "new-remote.txt"))
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups of the remotely deleted file = %v (%v), want one", backups, err)
+	}
+}
+
+func TestBisyncKeepsBothVersionsOfAConflict(t *testing.T) {
+	p := newPair(t)
+	p.write(p.local, "notes.txt", "base")
+	p.write(p.local, "other.txt", "other")
+	p.sync()
+	p.write(p.local, "notes.txt", "local version")
+	p.write(p.remote, "notes.txt", "remote version, newer")
+	later := time.Now().Add(time.Minute)
+	if err := os.Chtimes(filepath.Join(p.remote, "notes.txt"), later, later); err != nil {
+		t.Fatal(err)
+	}
+	p.sync()
+	p.expect("notes.txt", "remote version, newer")
+	p.expect("notes.txt.conflict1", "local version")
+}
+
+func TestBisyncRefusesMassDeletionUnlessForced(t *testing.T) {
+	p := newPair(t)
+	for _, name := range []string{"a", "b", "c", "d"} {
+		p.write(p.local, name, name)
+	}
+	p.sync()
+	for _, name := range []string{"a", "b", "c"} {
+		p.remove(p.local, name)
+	}
+	if err := syncOnce(context.Background(), p.cfg, false); err == nil {
+		t.Fatal("expected the safety check to refuse the deletion")
+	}
+	p.cfg.force = true
+	p.sync()
+	p.expect("a", "")
+	p.expect("d", "d")
+}
+
+func TestBisyncHandlesTheOnlyFile(t *testing.T) {
+	p := newPair(t)
+	p.sync()
+	p.write(p.remote, "only.txt", "first")
+	p.sync()
+	p.expect("only.txt", "first")
+	p.write(p.local, "only.txt", "every file changed")
+	p.sync()
+	p.expect("only.txt", "every file changed")
+	p.remove(p.local, "only.txt")
+	p.sync()
+	p.expect("only.txt", "")
+}
+
+func TestBisyncRefusesAnEmptiedSource(t *testing.T) {
+	p := newPair(t)
+	p.write(p.local, "a.txt", "a")
+	p.sync()
+	p.remove(p.local, "a.txt")
+	p.remove(p.local, markerName)
+	if err := syncOnce(context.Background(), p.cfg, false); err == nil {
+		t.Fatal("expected an emptied source to be refused")
+	}
+	if _, err := os.Stat(filepath.Join(p.remote, "a.txt")); err != nil {
+		t.Fatalf("remote file was lost: %v", err)
 	}
 }
 
@@ -116,131 +267,20 @@ func TestLocalHasFiles(t *testing.T) {
 	}
 }
 
-func TestSyncStatePersistsBootstrapMode(t *testing.T) {
+func TestSyncStateIsPerPair(t *testing.T) {
 	cfg := config{source: "/tmp/source", remote: "gdrive:archive", stateDir: t.TempDir()}
-	if err := writeSyncState(cfg, stateBootstrapPull); err != nil {
+	if err := writeSyncState(cfg, stateBisync); err != nil {
 		t.Fatal(err)
 	}
 	got, err := readSyncState(cfg)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || got != stateBisync {
+		t.Fatalf("readSyncState() = %q, %v", got, err)
 	}
-	if got != stateBootstrapPull {
-		t.Fatalf("readSyncState() = %q, want %q", got, stateBootstrapPull)
+	cfg.remote = "gdrive:other"
+	got, err = readSyncState(cfg)
+	if err != nil || got != "" {
+		t.Fatalf("unrelated pair has state %q, %v", got, err)
 	}
-	otherPair := cfg
-	otherPair.remote = "gdrive:other"
-	otherState, err := readSyncState(otherPair)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if otherState != "" {
-		t.Fatalf("unrelated pair has state %q", otherState)
-	}
-}
-
-func TestSyncOnceBootstrapsFromThePopulatedSide(t *testing.T) {
-	for _, test := range []struct {
-		name           string
-		localHasFiles  bool
-		remoteCount    string
-		wantSourceSide string
-	}{
-		{name: "local to empty remote", localHasFiles: true, remoteCount: "0", wantSourceSide: "local"},
-		{name: "remote to empty local", remoteCount: "1", wantSourceSide: "remote"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			root := t.TempDir()
-			source := filepath.Join(root, "source")
-			if err := os.MkdirAll(source, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if test.localHasFiles {
-				if err := os.WriteFile(filepath.Join(source, "notes.txt"), []byte("data"), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			stub, logPath := writeRcloneStub(t)
-			t.Setenv("RCLONE_TEST_LOG", logPath)
-			t.Setenv("RCLONE_TEST_COUNT", test.remoteCount)
-			cfg := config{source: source, remote: "gdrive:archive", rclone: stub, stateDir: filepath.Join(root, "state")}
-			if err := syncOnce(context.Background(), cfg, false); err != nil {
-				t.Fatal(err)
-			}
-			commands, err := os.ReadFile(logPath)
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantTransfer := "copy --log-level INFO --create-empty-src-dirs " + source + " " + cfg.remote
-			if test.wantSourceSide == "remote" {
-				wantTransfer = "copy --log-level INFO --create-empty-src-dirs " + cfg.remote + " " + source
-			}
-			if !strings.Contains(string(commands), wantTransfer) {
-				t.Fatalf("rclone commands %q do not contain %q", commands, wantTransfer)
-			}
-			state, err := readSyncState(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if state != stateInitialized {
-				t.Fatalf("state = %q, want %q", state, stateInitialized)
-			}
-		})
-	}
-}
-
-func TestSyncOnceResumesInterruptedBootstrapDirection(t *testing.T) {
-	root := t.TempDir()
-	source := filepath.Join(root, "source")
-	if err := os.MkdirAll(source, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	stub, logPath := writeRcloneStub(t)
-	t.Setenv("RCLONE_TEST_LOG", logPath)
-	t.Setenv("RCLONE_TEST_COUNT", "1")
-	markerPath := filepath.Join(root, "fail-once")
-	t.Setenv("RCLONE_TEST_FAIL_MARKER", markerPath)
-	t.Setenv("RCLONE_TEST_FAIL_COPY_ONCE", "1")
-	cfg := config{source: source, remote: "gdrive:archive", rclone: stub, stateDir: filepath.Join(root, "state")}
-	if err := syncOnce(context.Background(), cfg, false); err == nil {
-		t.Fatal("expected first copy attempt to fail")
-	}
-	state, err := readSyncState(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state != stateBootstrapPull {
-		t.Fatalf("pending state = %q, want %q", state, stateBootstrapPull)
-	}
-	if err := syncOnce(context.Background(), cfg, false); err != nil {
-		t.Fatal(err)
-	}
-	state, err = readSyncState(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if state != stateInitialized {
-		t.Fatalf("final state = %q, want %q", state, stateInitialized)
-	}
-	commands, err := os.ReadFile(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Count(string(commands), "size --json") != 1 || strings.Count(string(commands), "copy --log-level") != 2 {
-		t.Fatalf("unexpected retry commands: %q", commands)
-	}
-}
-
-func writeRcloneStub(t *testing.T) (string, string) {
-	t.Helper()
-	root := t.TempDir()
-	path := filepath.Join(root, "rclone")
-	logPath := filepath.Join(root, "commands.log")
-	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$RCLONE_TEST_LOG\"\ncase \"$1\" in\nsize) printf '{\\\"count\\\":%s,\\\"bytes\\\":0}\\n' \"$RCLONE_TEST_COUNT\" ;;\ncopy) if [ \"${RCLONE_TEST_FAIL_COPY_ONCE:-0}\" = 1 ] && [ ! -e \"$RCLONE_TEST_FAIL_MARKER\" ]; then : > \"$RCLONE_TEST_FAIL_MARKER\"; exit 23; fi ;;\nesac\n"
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return path, logPath
 }
 
 func TestAddTreeWatchesNestedDirectories(t *testing.T) {

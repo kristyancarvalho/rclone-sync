@@ -20,5 +20,8 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install rclone
+        run: go install github.com/rclone/rclone@v1.76.1
+
       - name: Validate and test
         run: make check

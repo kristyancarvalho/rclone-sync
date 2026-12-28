@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,15 +21,16 @@ import (
 )
 
 const (
-	defaultRemote      = "gdrive:Documentos-Arch"
-	defaultRclone      = "rclone"
-	defaultDebounce    = 2 * time.Second
-	initialRetry       = 2 * time.Second
-	maxRetry           = time.Minute
-	stateInitialized   = "initialized"
-	stateBootstrapPush = "bootstrap-push"
-	stateBootstrapPull = "bootstrap-pull"
-	stateInitialSync   = "initial-sync"
+	defaultRemote   = "gdrive:Documentos-Arch"
+	defaultRclone   = "rclone"
+	defaultDebounce = 2 * time.Second
+	defaultInterval = 30 * time.Second
+	initialRetry    = 2 * time.Second
+	maxRetry        = time.Minute
+	stateBisync     = "bisync"
+	markerName      = ".rclone-sync"
+	markerContent   = "Keep this file. rclone-sync uses it to synchronize safely.\n"
+	criticalExit    = 7
 )
 
 type config struct {
@@ -39,6 +39,9 @@ type config struct {
 	rclone   string
 	stateDir string
 	debounce time.Duration
+	interval time.Duration
+	resync   bool
+	force    bool
 }
 
 func main() {
@@ -87,6 +90,8 @@ func parseSyncFlags(args []string) (config, bool, error) {
 	fs.SetOutput(os.Stderr)
 	cfg := configFlags(fs)
 	dryRun := fs.Bool("dry-run", false, "show planned changes without applying them")
+	fs.BoolVar(&cfg.resync, "resync", false, "merge both sides again without deleting files")
+	fs.BoolVar(&cfg.force, "force", false, "apply changes that the safety checks would refuse")
 	if err := fs.Parse(args); err != nil {
 		return config{}, false, err
 	}
@@ -101,6 +106,7 @@ func parseWatchFlags(args []string) (config, error) {
 	fs.SetOutput(os.Stderr)
 	cfg := configFlags(fs)
 	debounce := fs.Duration("debounce", defaultDebounce, "delay after filesystem changes before syncing")
+	interval := fs.Duration("interval", defaultInterval, "how often to check the remote for changes")
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
 	}
@@ -110,6 +116,10 @@ func parseWatchFlags(args []string) (config, error) {
 	cfg.debounce = *debounce
 	if cfg.debounce <= 0 {
 		return config{}, errors.New("debounce must be greater than zero")
+	}
+	cfg.interval = *interval
+	if cfg.interval <= 0 {
+		return config{}, errors.New("interval must be greater than zero")
 	}
 	return *cfg, nil
 }
@@ -176,6 +186,9 @@ func prepare(cfg *config, requireDebounce bool) error {
 		return fmt.Errorf("resolve state directory: %w", err)
 	}
 	cfg.stateDir = stateDir
+	if relative, err := filepath.Rel(source, stateDir); err == nil && filepath.IsLocal(relative) {
+		return fmt.Errorf("state directory %q must be outside the source directory", stateDir)
+	}
 	if requireDebounce && cfg.debounce <= 0 {
 		return errors.New("debounce must be greater than zero")
 	}
@@ -201,55 +214,45 @@ func syncOnce(ctx context.Context, cfg config, dryRun bool) error {
 	if err != nil {
 		return err
 	}
-	if state == stateInitialized {
-		return transfer(ctx, cfg, "sync", cfg.source, cfg.remote, dryRun)
-	}
-	if state == "" && !dryRun {
+	resync := cfg.resync || state != stateBisync
+	if resync && !dryRun {
 		if err := runRclone(ctx, cfg, "mkdir", cfg.remote); err != nil {
 			return fmt.Errorf("create remote destination: %w", err)
 		}
 	}
-	if state == "" {
-		localHasFiles, err := localHasFiles(cfg.source)
+	if !dryRun {
+		if err := ensureMarker(cfg.source, resync); err != nil {
+			return err
+		}
+	}
+	log.Printf("starting bisync between %s and %s (resync: %t)", cfg.source, cfg.remote, resync)
+	if err := runRcloneArgs(ctx, cfg, bisyncArgs(cfg, resync, dryRun, time.Now())); err != nil {
+		return err
+	}
+	if !resync || dryRun {
+		return nil
+	}
+	return writeSyncState(cfg, stateBisync)
+}
+
+func ensureMarker(source string, resync bool) error {
+	path := filepath.Join(source, markerName)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if !resync {
+		hasFiles, err := localHasFiles(source)
 		if err != nil {
 			return fmt.Errorf("inspect local source: %w", err)
 		}
-		remoteHasFiles, err := remoteHasFiles(ctx, cfg)
-		if err != nil {
-			return err
-		}
-		state = chooseInitialMode(localHasFiles, remoteHasFiles)
-		if !dryRun {
-			if err := writeSyncState(cfg, state); err != nil {
-				return err
-			}
+		if !hasFiles {
+			return nil
 		}
 	}
-	if state == stateBootstrapPull {
-		return finishInitialTransfer(ctx, cfg, "copy", cfg.remote, cfg.source, dryRun)
-	}
-	if state == stateBootstrapPush {
-		return finishInitialTransfer(ctx, cfg, "copy", cfg.source, cfg.remote, dryRun)
-	}
-	return finishInitialTransfer(ctx, cfg, "sync", cfg.source, cfg.remote, dryRun)
-}
-
-func finishInitialTransfer(ctx context.Context, cfg config, command, source, remote string, dryRun bool) error {
-	if err := transfer(ctx, cfg, command, source, remote, dryRun); err != nil {
-		return err
-	}
-	if !dryRun {
-		if err := writeSyncState(cfg, stateInitialized); err != nil {
-			return err
-		}
+	if err := os.WriteFile(path, []byte(markerContent), 0o600); err != nil {
+		return fmt.Errorf("create marker file: %w", err)
 	}
 	return nil
-}
-
-func transfer(ctx context.Context, cfg config, command, source, remote string, dryRun bool) error {
-	args := transferArgs(command, source, remote, dryRun)
-	log.Printf("starting %s from %s to %s", command, source, remote)
-	return runRcloneArgs(ctx, cfg, args)
 }
 
 func runRclone(ctx context.Context, cfg config, command string, args ...string) error {
@@ -257,37 +260,69 @@ func runRclone(ctx context.Context, cfg config, command string, args ...string) 
 }
 
 func runRcloneArgs(ctx context.Context, cfg config, args []string) error {
+	detector := &authDetector{}
 	cmd := exec.CommandContext(ctx, cfg.rclone, args...)
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stderr = io.MultiWriter(os.Stderr, detector)
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	cmd.WaitDelay = 30 * time.Second
 	if err := cmd.Run(); err != nil {
+		if detector.expired {
+			remote, _, _ := strings.Cut(cfg.remote, ":")
+			return fmt.Errorf("rclone authorization expired, run \"rclone config reconnect %s:\": %w", remote, err)
+		}
+		if detector.refused {
+			return fmt.Errorf("safety check refused the changes, review the log and run \"rclone-sync sync --force\" if they are intended: %w", err)
+		}
+		var exitErr *exec.ExitError
+		if args[0] == "bisync" && errors.As(err, &exitErr) && exitErr.ExitCode() == criticalExit {
+			return fmt.Errorf("rclone bisync aborted, review the log and run \"rclone-sync sync --resync\": %w", err)
+		}
 		return fmt.Errorf("rclone %s failed: %w", args[0], err)
 	}
 	log.Printf("rclone %s completed", args[0])
 	return nil
 }
 
-func syncArgs(cfg config, dryRun bool) []string {
-	return transferArgs("sync", cfg.source, cfg.remote, dryRun)
+type authDetector struct {
+	expired bool
+	refused bool
 }
 
-func transferArgs(command, source, remote string, dryRun bool) []string {
-	args := []string{command, "--log-level", "INFO", "--create-empty-src-dirs"}
+func (d *authDetector) Write(data []byte) (int, error) {
+	if strings.Contains(string(data), "invalid_grant") {
+		d.expired = true
+	}
+	if strings.Contains(string(data), "Safety abort") {
+		d.refused = true
+	}
+	return len(data), nil
+}
+
+func bisyncArgs(cfg config, resync, dryRun bool, now time.Time) []string {
+	args := []string{
+		"bisync", cfg.source, cfg.remote,
+		"--log-level", "INFO",
+		"--workdir", filepath.Join(cfg.stateDir, "bisync"),
+		"--backup-dir1", filepath.Join(cfg.stateDir, "backups", now.Format("20060102-150405.000")),
+		"--create-empty-src-dirs",
+		"--drive-skip-gdocs",
+		"--resilient",
+		"--recover",
+		"--max-lock", "2m",
+		"--conflict-resolve", "newer",
+		"--conflict-loser", "num",
+	}
+	if resync {
+		args = append(args, "--resync-mode", "newer")
+	}
+	if cfg.force {
+		args = append(args, "--force")
+	}
 	if dryRun {
 		args = append(args, "--dry-run")
 	}
-	args = append(args, source, remote)
 	return args
-}
-
-func chooseInitialMode(localHasFiles, remoteHasFiles bool) string {
-	if !localHasFiles && remoteHasFiles {
-		return stateBootstrapPull
-	}
-	if localHasFiles && !remoteHasFiles {
-		return stateBootstrapPush
-	}
-	return stateInitialSync
 }
 
 func localHasFiles(root string) (bool, error) {
@@ -296,39 +331,13 @@ func localHasFiles(root string) (bool, error) {
 		if walkErr != nil {
 			return walkErr
 		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
+		if entry.Type().IsRegular() {
 			hasFiles = true
 			return filepath.SkipAll
 		}
 		return nil
 	})
 	return hasFiles, err
-}
-
-func remoteHasFiles(ctx context.Context, cfg config) (bool, error) {
-	cmd := exec.CommandContext(ctx, cfg.rclone, "size", "--json", cfg.remote)
-	output, err := cmd.Output()
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
-			return false, fmt.Errorf("inspect remote destination: %w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
-		}
-		return false, fmt.Errorf("inspect remote destination: %w", err)
-	}
-	var summary struct {
-		Count int64 `json:"count"`
-	}
-	if err := json.Unmarshal(output, &summary); err != nil {
-		return false, fmt.Errorf("decode remote size response: %w", err)
-	}
-	return summary.Count > 0, nil
 }
 
 func readSyncState(cfg config) (string, error) {
@@ -340,13 +349,7 @@ func readSyncState(cfg config) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read synchronization state: %w", err)
 	}
-	state := strings.TrimSpace(string(data))
-	switch state {
-	case stateInitialized, stateBootstrapPush, stateBootstrapPull, stateInitialSync:
-		return state, nil
-	default:
-		return "", fmt.Errorf("invalid synchronization state in %s", path)
-	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 func writeSyncState(cfg config, state string) error {
@@ -390,7 +393,9 @@ func watch(ctx context.Context, cfg config) error {
 	if err := addTree(watcher, cfg.source); err != nil {
 		return fmt.Errorf("watch source directory: %w", err)
 	}
-	log.Printf("watching %s and syncing to %s", cfg.source, cfg.remote)
+	log.Printf("watching %s and checking %s every %s", cfg.source, cfg.remote, cfg.interval)
+	poll := time.NewTicker(cfg.interval)
+	defer poll.Stop()
 
 	results := make(chan error, 1)
 	var timer *time.Timer
@@ -461,6 +466,9 @@ func watch(ctx context.Context, cfg config) error {
 				return fmt.Errorf("refresh source watches: %w", err)
 			}
 			schedule()
+		case <-poll.C:
+			pending = true
+			startSync()
 		case <-timerC:
 			timerC = nil
 			pending = true
@@ -523,6 +531,7 @@ func writeServiceUnit(args []string) error {
 	cfg := configFlags(fs)
 	binary := fs.String("binary", "", "installed binary path")
 	debounce := fs.Duration("debounce", defaultDebounce, "delay after filesystem changes before syncing")
+	interval := fs.Duration("interval", defaultInterval, "how often to check the remote for changes")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -535,13 +544,16 @@ func writeServiceUnit(args []string) error {
 	if *debounce <= 0 {
 		return errors.New("debounce must be greater than zero")
 	}
+	if *interval <= 0 {
+		return errors.New("interval must be greater than zero")
+	}
 	if strings.TrimSpace(cfg.remote) == "" || !strings.Contains(cfg.remote, ":") {
 		return fmt.Errorf("remote %q must use rclone remote:path syntax", cfg.remote)
 	}
 	if strings.TrimSpace(cfg.rclone) == "" {
 		return errors.New("rclone executable is required")
 	}
-	values := []string{*binary, "watch", "--source", cfg.source, "--remote", cfg.remote, "--rclone", cfg.rclone, "--debounce", debounce.String(), "--state-dir", cfg.stateDir}
+	values := []string{*binary, "watch", "--source", cfg.source, "--remote", cfg.remote, "--rclone", cfg.rclone, "--debounce", debounce.String(), "--interval", interval.String(), "--state-dir", cfg.stateDir}
 	if _, err := io.WriteString(os.Stdout, "[Unit]\nDescription=rclone-sync\n\n[Service]\nType=simple\nExecStart="+quoteSystemd(values)+"\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"); err != nil {
 		return fmt.Errorf("write service unit: %w", err)
 	}

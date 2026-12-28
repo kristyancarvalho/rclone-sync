@@ -12,4 +12,4 @@ Include:
 
 ## Supported versions
 
-Security fixes are applied to the latest version on the `master` branch.
+Security fixes are applied to the latest version on the `main` branch.
